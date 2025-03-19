@@ -321,7 +321,7 @@ precisely below.
 An introduced type variable is _relevant_ if it occurs in the body of the type
 that introduces it; otherwise, it is _irrelevant_. For example, `a` is relevant
 in `forall a . a -> !a`, but `a` is irrelevant in `forall a b . b -> !b`. This
-term refers to [reference logic][reference-logic], as in a sense, we are not
+term refers to [relevance logic][relevance-logic], as in a sense, we are not
 allowed to introduce type variables that we never 'use'.
 
 An introduced type variable in a computation type is _determined_ if it occurs
