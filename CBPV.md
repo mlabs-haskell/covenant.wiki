@@ -632,6 +632,81 @@ rewrites]
 
 [TODO: Explain how we do this]
 
+## Carrying unifiables
+
+Consider the computation type `forall a b c . ({a, b} -> !c) -> !(a -> b ->
+!c)`, with an argument of type `forall a . ({a, Integer} -> !String)`. We expect
+the result of this application to be `forall a . (a -> Integer -> !String)`,
+which, in our representation, would be a `ThunkT (CompT 1 ...)`. However, the
+procedure we have previously described would instead produce a `ThunkT (CompT 0
+...)`, as the return of the function type did not introduce any type variables.
+This is clearly wrong: not only should we note that the result acts as an
+introducer, the data type doesn't even make sense.
+
+To solve this problem, we need to consider in what circumstances it can arise.
+Since only computation types (and by extension, thunks wrapping them) and lists
+can introduce type variables, it means that results whose type is not one of
+these two cannot be subject to this problem. Additionally, we note that this
+problem _only_ arises with unifiable type variables: rigid and wildcard
+variables are never affected by this problem. 
+
+Our solution operates in several stages. Firstly, after identifying that a
+result might be vulnerable to this problem, we need to determine how many
+unifiables remain in it. We will describe this procedure for a single value type
+result below (thus, for the list case), as the thunk case is an extension of
+this approach:
+
+```haskell
+collectUnifiables :: ValT Renamed -> Set (Index "tyvar")
+collectUnifiables = \case 
+    Abstraction t -> case t of 
+        Unifiable index -> Set.singleton index
+        _ -> Set.empty
+    BuiltinFlat _ -> Set.empty
+    BuiltinNested t -> case t of 
+        ListT _ t' -> collectUnifiables t'
+        PairT t1 t2 -> collectUnifiables t1 <> collectUnifiables t2
+    ThunkT (CompT _ xs) -> foldMap collectUnifiables xs
+```
+
+As we concern ourselves only with unifiables, we collect only their `Index`es.
+We ignore flat types and non-unifiable type variables (as they contribute
+nothing), and in the case of nested types or thunks, we collect all unifiables
+of their component types. We need only know the unique `Index`es that remain,
+hence our use of a set.
+
+We now describe the full procedure for 'fixing up' list type results:
+
+```haskell
+fixUpListT :: ValT Renamed -> BuiltinNestedT Renamed
+fixUpListT nestedT = 
+    let remainingUnifiables = collectUnifiables nestedT
+    let requiredIntroductions = Set.size remainingUnifiables
+    -- This is necessary to convert `requiredIntroductions` to a 'Count'
+    -- While we know that this can never be negative, as set length is 
+    -- an `Int` in Haskell, we are forced to resort to `fromJust`
+    asCount = fromJust . preview intCount $ requiredIntroductions
+    -- Similar to the above
+    indexesToUse = mapMaybe (preview intIndex) [0, 1 .. requiredIntroductions - 1]
+    renames = zipWith (\i r -> (i, Abstraction . Unifiable $ r)) (Set.toList remainingUnifiables) indexesToUse
+    fixed = foldl' (\acc (i, r) -> substitute i r acc) t renames
+  in ListT asCount fixed
+```
+
+The process re-uses the `substitute` procedure we defined earlier. We need to do
+this, as we may use non-contiguous `Index`es in the result, or not begin at the
+zero index; performing substitution allows us to solve this problem. The
+procedure first collects all unique unifiables (or rather, their `Index`es),
+determines how many type variables the fixed result would have to introduce,
+then substitutes the unifiables in the result to ensure a contiguous set of
+`Index`es are used, starting from the zero `Index`, that doesn't fall 'out of
+bounds'.
+
+We use a similar procedure for thunks. The collection of unifiables is done
+across all the argument types and the return, and the substitution is done on a
+type-by-type basis in the computation type, but otherwise, the process is the
+same.
+
 # More information
 
 Our work is based on a range of ideas, the sources for which we provide below.
