@@ -31,6 +31,8 @@ type `forall a . a -> !(forall b . b -> !a)` has the introduction section
 `a` _occurs_ in its body; `a` is referred to as an _introduced type variable_ in 
 this type.
 
+A _concrete_ type has no type variables.
+
 # Computation types versus value types
 
 [TODO: introduce the concept, give examples]
@@ -397,7 +399,7 @@ describe these operations in turn, before showing how they are used in renaming
 both computation and value types. Firstly, we need a procedure which allows us
 to enter a lower scope when renaming:
 
-```
+```haskell
 enterLowerScope :: Count "tyvar" -> RenameState -> RenameState
 enterLowerScope abses x =
   let fresh = view #idSource x
@@ -408,11 +410,227 @@ enterLowerScope abses x =
    in over #tracker ((:) entry) . set #idSource (fresh + 1) $ x
 ```
 
-[TODO: Explain in broad terms how we rename things]
+Given a `Count "tyvar"` representing the number of type variables bound by the
+scope we're entering, we construct a new stack element consisting of a fresh
+unique scope identifier, together with a `Bool` to indicate whether each of
+these type variables occurs. Initially, all these `Bool`s are `False`, as upon
+entering the new scope, we have yet to find any occurrence of anything. This
+combination gets pushed to the stack, and the source of fresh identifiers gets
+updated. 
+
+It is notable that we assign fresh identifiers to scopes eagerly: that is, we
+don't wait to see whether any wildcard variables have been found. While perhaps
+somewhat inefficient (each scope entry 'burns' an identifier even if we never
+end up using it), this is easier, and the number of available fresh identifiers
+is so large that this is unlikely to ever become a problem.
+
+To 'undo' this operation once we are finished with a scope, we use the
+following:
+
+```haskell
+exitLowerScope :: RenameState -> RenameState
+exitLowerScope = over #tracker tail
+```
+
+We observe that by doing this, we 'forget' the unique identifier used (or not
+used) in that scope, but do _not_ 'reset' the source of fresh identifiers. This
+is why we must use `State` instead of `Reader` for renaming. 
+
+Lastly, we need a helper which we call whenever we find an occurrence of a type
+variable in a scope:
+
+```haskell
+noteOccurred :: DeBruijn -> Index "tyvar" -> RenameState -> RenameState
+noteOccurred scope index =
+    -- `review intIndex` converts an Index into an Int corresponding to the 
+    -- (zero-indexed) position it represents
+    set (#tracker % ix (asInt scope) % _1 % ix (review intIndex index)) True
+```
+
+We perform two indexed lookups: one based on the scope of the variable (as
+designated by its DeBruijn index), the other based on its positional index. To
+make the first lookup easier, we use a stack to track scope information: this
+way, the `Z` DeBruijn index corresponds to the top stack element, the `S Z`
+DeBruijn index to the element below the top stack element, etc. We
+unconditionally set the `Bool` tracking the corresponding variable in that scope
+to `True`.
+
+To run a `RenameM`, we simply execute its computation with the counter at `0`
+and an empty stack:
+
+```haskell
+runRenameM :: forall (a :: Type) . RenameM a -> Either RenameError a
+runRenameM (RenameM comp) = evalState (runExceptT comp) (RenameState 0 [])
+```
+
+We can now describe the renaming process. We will first consider renaming of
+value types, as computation types are a minor extension, and use value type
+renaming as a subroutine. The key functionality requires is the renaming of
+`AbstractTy` to `Renamed`:
+
+```haskell
+renameAbstract :: AbstractTy -> RenameM Renamed
+renameAbstract (BoundAt scope index) = RenameM $ do
+    trueLevel <- gets (\x -> view (#tracker % to length) x - asInt scope)
+    -- `!?` indexes in Maybe, returning Nothing on an out-of-bounds index
+    scopeInfo <- gets (\x -> view #tracker x !? asInt scope)
+    let asIntIx = review intIndex index
+    case scopeInfo of 
+        Nothing -> pure . Rigid trueLevel $ index
+        Just (varTracker, uniqueScopeId) -> case varTracker !? asIntIx of 
+            Nothing -> throwError . InvalidAbstractionReference trueLevel $ index
+            Just _ -> do
+                modify (noteOccurred scope index)
+                pure $ if trueLevel == 1
+                       then Unifiable index
+                       else Wildcard uniqueScopeId index
+```
+
+The first stage in the renaming process for `AbstractTy` involves querying the
+renamer environment for the offset between the current scope the renamer is in
+and the scope being referenced by the DeBruijn index of the `AbstractTy` being
+renamed. We call this the 'true level'. We observe that for any type
+abstractions bound in the renaming scope, the true level will be 1; lower true
+levels correspond to variables bound in a scope that encloses the renaming scope
+(thus, rigid type variables), and higher true levels correspond to variables
+bound in a scope enclosed by the renaming scope (thus, wildcard type variables).
+
+We also need to access any information that the renaming environment has about
+the scope being referred to in the `AbstractTy`. We achieve this by using the
+DeBruijn index as an index from the top of the stack: thus, `Z` corresponds to
+the top of the stack, `S Z` to the element below the top element, etc. If this
+access is in bounds, then the variable must have been bound in a scope that the
+renamer has 'seen' up to this point; otherwise, we know that the variable _must_
+be rigid, and rename it as such.
+
+If we have information about the scope being referred to available from our
+environment, it will consist of two parts:
+
+* A unique identifier for that scope, as produced when we first entered it; and
+* A collection of `Bool`s indicating whether any given variable bound in this
+  scope has occurred so far.
+
+We then check whether the positional index for the `AbstractTy` designates a
+variable bound in that scope: if not, we error out and indicate that we have an
+impossible situation. Having verified that the positional index refers to a type
+variable actually bound, we then check whether the true level is 1: if it is, we
+rename to a unifiable type variable with the given positional index. Otherwise,
+we rename to a wildcard, making use of the unique scope identifier previously
+assigned. In either case, we note that this variable has occurred by setting the
+corresponding `Bool` to `True`.
+
+`renameAbstract` as described above is the core functionality of the renamer:
+all other functionality essentially wraps it, while making sure that scope
+changes are tracked. We demonstrate this tracking by describing how nested types
+are renamed:
+
+```haskell
+renameNestedT :: BuiltinNestedT AbstractTy -> RenameM (BuiltinNestedT Renamed)
+renameNestedT = \case
+    ListT abstractions t -> RenameM $ do
+        modify (enterLowerScope abstractions)
+        -- coerce is used here to unwrap the RenameM newtype wrapper
+        renamed <- coerce . renameValT $ t
+        ourAbstractions <- gets (view (#tracker % to head % _1))
+        unless (and ourAbstractions) (throwError IrrelevantAbstraction)
+        modify exitLowerScope
+        pure . ListT abstractions $ renamed
+    PairT t1 t2 -> RenameM $ do
+        renamed1 <- coerce . renameValT $ t1
+        renamed2 <- coerce . renameValT $ t2
+        pure . PairT renamed1 $ renamed2
+```
+
+We can see the difference between the builtin list and builtin pair types here:
+the first of these creates a new scope, while the second does not. Both of
+these require a recursive call to `renameValT` (to be defined later) to perform
+renaming on the nested type(s), but the difference in scoping must be dealt with
+per type.
+
+For lists, we first enter a lower scope, inserting the relevant information into
+the renamer state by using the specified count of abstractions being bound. We
+then perform the renaming, then verify that every variable we introduce has
+occurred. If this is not the case, we signal that we have an irrelevant type
+variable; otherwise, we exit the scope, cleaning up the environment, and return
+the renamed list type.
+
+For pairs, the procedure is more straightforward, as there is no change of
+scope. We recurse down each 'side' of the pair, renaming as we go, then
+reconstruct the pair type with the renamed component types.
+
+We can now give the definition of `renameValT`, which mostly just wraps the
+functionality of the previously-defined helpers:
+
+```haskell
+renameValT :: ValT AbstractTy -> RenameM (ValT Renamed)
+renameValT = \case
+    BuiltinFlat t -> pure . BuiltinFlat $ t
+    ThunkT t -> ThunkT <$> renameCompT t
+    BuiltinNested t -> BuiltinNested <$> renameNestedT t
+    Abstraction t -> Abstraction <$> renameAbstraction t
+```
+
+We note that for every value type we have but one, `renameValT` delegates its
+work to a helper. The only exception are flat types, which do not contain type
+variables, and thus, do not change under renaming. For nested types and type
+variables, we delegate to `renameNestedT` and `renameAbstraction` from before,
+while for thunks, we delegate to `renameCompT`, which we are about to define.
+
+To complete the presentation of renaming, we now show the renaming procedure for
+computation types:
+
+```haskell
+renameCompT :: CompT AbstractTy -> RenameM (CompT Renamed)
+renameCompT (CompT abstractions xs) = RenameM $ do
+    modify (enterLowerScope abstractions)
+    renamedArgs <- traverse (coerce . renameValT) (init xs)
+    ourAbstractions <- gets (view (#tracker % to head % _1))
+    unless (and ourAbstractions) (throwError UndeterminedAbstraction)
+    renamedResult <- coerce . renameValT . last $ xs
+    modify exitLowerScope
+    pure . CompT abstractions . snoc renamedArgs $ renamedResult
+```
+
+`renameCompT` is similar in many ways to the list renaming procedure in
+`renameNestedT`: both have a scope boundary we must track, and both perform
+their renaming by recursing down to `renameValT`. However, there are two
+differences:
+
+* Whereas list types require one renaming, computation types require one
+  renaming _per argument type_, plus one more for the return;
+* Whereas list types check for irrelevant variables after renaming their nested
+  type, computation types check for _undetermined_ variables after renaming
+  their _argument_ types.
+
+In other respects, the pattern is familiar: step into a new scope with new
+tracking information, rename, check for a condition to be satisfied, step back
+out.
+
+[TODO: maybe close out with something more?]
 
 ## Applying arguments to computations
 
-[TODO: Fill this in]
+A key part of the type checking process is _type application_. More precisely,
+when given a (renamed) computation type, and a collection of (renamed) argument
+types, we need to establish:
+
+1. Does applying those arguments to this computation even make sense?
+2. What is the type of the result?
+
+Both of these are somewhat nontrivial, as Covenant has polymorphism (and thus,
+type variables), which behave differently depending on their scopes, as
+discussed previously. The renaming process helps identify how type variables
+should be treated, but the rest of the process still remains. We describe this
+process below.
+
+## Type specificity
+
+[TODO: Talk about the subtype preorder]
+
+[TODO: Describe how certain detected subtypings trigger unification and
+rewrites]
+
+[TODO: Explain how we do this]
 
 # More information
 
