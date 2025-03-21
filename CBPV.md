@@ -35,9 +35,7 @@ A _concrete_ type has no type variables.
 
 # Computation types versus value types
 
-[TODO: introduce the concept, give examples]
-
-The essence of CPBV is that terms (and their types) are separated into two
+The essence of CBPV is that terms (and their types) are separated into two
 varieties:
 
 * _Computations_, which 'do something'; and
@@ -49,7 +47,123 @@ computations are deliberately limited in what we can do with them: we can apply
 them to arguments, turn them into values (by thunking), but not really anything
 more.
 
-[TODO: give specifics, including why CBPV gives us known arities]
+To describe CBPV, we borrow the examples given [here][betting], with slight
+rephrasing. Consider the following representation of a standard STLC-style type
+system:
+
+```haskell
+data Ty = AnInteger | AFun Ty Ty
+
+data Term = Var Int | 
+            I Integer | 
+            Fun Int Term |
+            App Term Term
+```
+
+We note in particular that a system of this type assumes all functions to have
+arity 1: that is, any function takes _exactly_ one argument. A system such as
+the one above does not distinguish (directly) between a `Term` that represents a
+finished computation result, and a `Term` that represents a computation that is
+yet to complete. Indeed, the combination of these two phenomena allows us to
+treat all functions as if they only took a single argument, by returning `Fun`s
+(that is, computations not yet completed). 
+
+However, this creates a problem when evaluating `Term`s, as it is not clear
+whether we should evaluate the argument in an `App` before, or after,
+substitution. Each of these gives a different result (call-by-value versus
+call-by-name), and this becomes a semantic choice which the type system
+described above is oblivious to. Worse, these choices are not interchangeable:
+while it is possible to simulate call-by-need with call-by-value, the reverse is
+not the case. 
+
+As observed by [Levy][cbpv], this distinction is actually to do with whether
+`App` accepts values (that is, something 'finished') versus computations (that
+is, something 'in progress'). Therefore, by separating these two at the type
+level, with explicit 'moves' between the computations and values (and the
+corresponding types), we can make the type system aware of this distinction, and
+thus, allow us to express both call-by-value and call-by-need semantics, where
+they're needed, with types.
+
+To see how this may look, consider the following example:
+
+```haskell
+data ValTy = AnInteger | AThunk CompTy
+
+-- Or, secretly, NonEmpty ValTy
+data CompTy = AFun ValTy CompTy | AReturn ValTy
+
+data Value = Var Int |
+             I Integer | 
+             Thunk Comp
+
+data Comp = Fun Int Comp |
+            Return Value | 
+            App Comp Value
+```
+
+We see that at both the type and term level, we have the ability to 'move'
+between computation and value:
+
+* To turn a value term into a computation term, we use `Return`; to do the same
+  at the type level, we use `AReturn`.
+* To turn a computation term into a value term, we use `Thunk`; to do the same
+  at the type level, we use `AThunk`.
+
+Since arguments can only be applied to computations, and arguments must be
+values, we can now capture both call-by-value and call-by-name semantics, by
+choosing to pass non-`Thunk`s and `Thunk`s respectively. The type system can
+also ensure that we're not making any mistakes; as anyone who has had to
+diagnose space leaks in GHC Haskell can attest to, this can be difficult to do,
+and now, we don't have to.
+
+This separation of computations from values also has a
+practical outcome, as we can now be more clear about the arity of our functions.
+To see why, we observe that `CompTy ~ NonEmpty ValTy`, as witnessed by this pair
+of morphisms:
+
+```haskell
+toNonEmpty :: CompTy -> NonEmpty ValTy
+toNonEmpty = \case
+    AReturn t -> t :| []
+    AFun t ts -> NonEmpty.cons t . toNonEmpty $ ts
+
+fromNonEmpty :: NonEmpty ValTy -> CompTy
+fromNonEmpty (t :| ts) = case ts of 
+    [] -> Return t
+    (t' : ts') -> AFun t . fromNonEmpty $ t' :| ts'
+```
+
+We note that the last element of such a `NonEmpty` always corresponds to the
+`AReturn` data constructor, which represents the result of the computation once
+all its arguments have been applied. Thus, the number of arguments that any
+computation type expects can be determined:
+
+```haskell
+arity :: CompTy -> Int
+arity t = length (toNonEmpty t) - 1
+```
+
+To see how this makes a difference, consider these two definitions of the type
+of the `+` function:
+
+```haskell
+-- Integer -> !(Integer -> !Integer)
+plus1T :: CompTy
+plus1T = AFun AnInteger (AReturn (AThunk (AFun AnInteger (AReturn AnInteger)))) 
+
+-- Integer -> Integer -> !Integer
+plus2T :: CompTy
+plus2T = AFun AnInteger (AFun AnInteger (AReturn AnInteger))
+```
+
+In a more standard STLC, these two signatures are effectively the same; in CBPV,
+they are different, as `plus1T` has arity 1 and returns a thunk, while `plus2T`
+has arity 2, and returns an `Integer`. We can observe this by noting that
+`plus1T` is equivalent to `AnInteger :| [AThunk (AFun AnInteger (AReturn
+AnInteger))]`, while `plus2T` is equivalent to `AnInteger :| [AnInteger, AnInteger]` 
+by the `toNonEmpty` morphism. 
+
+[TODO: more?]
 
 ## What we do in Covenant
 
